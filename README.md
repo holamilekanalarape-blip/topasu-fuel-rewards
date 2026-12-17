@@ -1,3 +1,17 @@
+## Working product
+
+The runnable TOPASU Fuel app (customer wallet, station desk, fleet, control center) lives in [`apps/fuel-app`](apps/fuel-app).
+
+```bash
+cd apps/fuel-app
+npm install
+npm run dev
+```
+
+It is a TanStack Start app with a Postgres ledger (PGLite locally, Neon when `DATABASE_URL` is set). Points stay closed-loop. The token layer is not launched.
+
+The folders `apps/web`, `apps/mobile`, and `backend` are the earlier scaffold. `apps/fuel-app` is the build to demo.
+
 # TOPASU Fuel Rewards Platform
 
 **Fuel purchases → Rewards → Wallet → Fuel redemption → Merchant ecosystem**

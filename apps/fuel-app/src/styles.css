@@ -1,0 +1,86 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@theme {
+  --font-sans: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Newsreader", "Times New Roman", serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+
+  --color-background: #0c0d0b;
+  --color-foreground: #f1efe6;
+  --color-card: #151613;
+  --color-card-foreground: #f1efe6;
+  --color-popover: #1c1e19;
+  --color-popover-foreground: #f1efe6;
+  --color-primary: #e7e2d6;
+  --color-primary-foreground: #0c0d0b;
+  --color-secondary: #1c1e19;
+  --color-secondary-foreground: #f1efe6;
+  --color-muted: #1c1e19;
+  --color-muted-foreground: #9b9a91;
+  --color-accent: #7d9b7a;
+  --color-accent-foreground: #0c0d0b;
+  --color-destructive: #c45c4a;
+  --color-destructive-foreground: #f1efe6;
+  --color-border: #2a2c26;
+  --color-input: #2a2c26;
+  --color-ring: #e7e2d6;
+  --color-paper: #e7e2d6;
+  --color-ink: #0c0d0b;
+  --color-sage: #7d9b7a;
+  --color-hold: #c4a15a;
+
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 20px;
+  --radius-xl: 28px;
+  --radius: 12px;
+
+  --shadow-panel: 0 18px 40px -28px rgb(0 0 0 / 0.55);
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
+  html {
+    background: var(--color-background);
+    color: var(--color-foreground);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  body {
+    min-height: 100dvh;
+    background: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+  }
+  h1, h2, h3 {
+    text-wrap: balance;
+    font-family: var(--font-display);
+    letter-spacing: -0.03em;
+  }
+  p {
+    text-wrap: pretty;
+  }
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.hairline {
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--color-foreground) 12%, transparent);
+}
