@@ -150,6 +150,31 @@ export default defineConfig(({ command, isPreview }) => ({
     host: "0.0.0.0",
     port: 8080,
     strictPort: true,
+    warmup: {
+      clientFiles: [
+        "./src/routes/index.tsx",
+        "./src/routes/login.tsx",
+        "./src/routes/app/index.tsx",
+        "./src/routes/app/buy.tsx",
+        "./src/routes/app/scan.tsx",
+        "./src/routes/app/wallet.tsx",
+        "./src/routes/station/index.tsx",
+        "./src/routes/fleet/index.tsx",
+        "./src/routes/control/index.tsx",
+        "./src/components/topasu/qr-plate.tsx",
+      ],
+    },
+  },
+  optimizeDeps: {
+    include: [
+      "qrcode",
+      "html5-qrcode",
+      "recharts",
+      "sonner",
+      "lucide-react",
+      "@radix-ui/react-tabs",
+      "@tanstack/react-query",
+    ],
   },
   preview: {
     host: "127.0.0.1",
