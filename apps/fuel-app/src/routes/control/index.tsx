@@ -145,7 +145,7 @@ function ControlCenter() {
               <p>
                 Issuing, transferring, custodying or marketing a digital asset in Nigeria can bring
                 SEC virtual-asset categories into scope. This MVP stays on the rewards side of that
-                line: naira payments through a simulated PSP, points as merchant-funded discounts,
+                line: naira payments through Paystack, points as merchant-funded discounts,
                 and an audit log.
               </p>
               <p>

@@ -1,8 +1,8 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { getFleet, getHome, payFuel, quoteFuel } from "@/lib/topasu/api";
+import { checkoutFuel, confirmPaystack, getFleet, getHome, paymentConfig, quoteFuel } from "@/lib/topasu/api";
 import { makeIdempotencyKey } from "@/lib/topasu/ids";
 import { formatLitres, formatNaira } from "@/lib/format";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 
-export const Route = createFileRoute("/app/buy")({ component: BuyFuel });
+export const Route = createFileRoute("/app/buy")({
+  validateSearch: (search: Record<string, unknown>): { reference?: string } => {
+    const reference = typeof search.reference === "string" ? search.reference : "";
+    return reference ? { reference } : {};
+  },
+  component: BuyFuel,
+});
 
 const METHODS = [
   { id: "card", label: "Card" },
@@ -22,8 +28,11 @@ const METHODS = [
 
 function BuyFuel() {
   const qc = useQueryClient();
+  const navigate = useNavigate();
+  const { reference } = Route.useSearch();
   const home = useQuery({ queryKey: ["home"], queryFn: () => getHome() });
   const fleet = useQuery({ queryKey: ["fleet"], queryFn: () => getFleet() });
+  const psp = useQuery({ queryKey: ["psp"], queryFn: () => paymentConfig() });
   const stations = home.data?.stations ?? [];
   const [stationId, setStationId] = useState("ST-0001");
   const [pumpId, setPumpId] = useState("");
@@ -57,9 +66,36 @@ function BuyFuel() {
     return Math.min(home.data.wallet.points, Math.floor(quote.data.amount_kobo / 100));
   }, [quote.data, home.data]);
 
+  const naira = method === "card" || method === "bank";
+  const paystackOn = psp.data?.paystack === true;
+
+  const confirm = useMutation({
+    mutationFn: (ref: string) => confirmPaystack({ data: { reference: ref } }),
+    onSuccess: (res) => {
+      qc.invalidateQueries();
+      toast.success(
+        res.status === "held"
+          ? `Paid ${res.transaction_id}. Rewards held (risk ${res.risk}).`
+          : `${res.transaction_id} · +${res.points_earned} TOPASU`,
+      );
+      navigate({ to: "/app/buy", search: {}, replace: true });
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const seenRef = useRef("");
+
+  useEffect(() => {
+    if (!reference || seenRef.current === reference) return;
+    seenRef.current = reference;
+    confirm.mutate(reference);
+    // The mutation is stable enough; the reference is the trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reference]);
+
   const pay = useMutation({
     mutationFn: () =>
-      payFuel({
+      checkoutFuel({
         data: {
           station_id: stationId,
           pump_id: activePump!.id,
@@ -72,6 +108,10 @@ function BuyFuel() {
         },
       }),
     onSuccess: (res) => {
+      if (res.kind === "paystack") {
+        window.location.assign(res.authorization_url);
+        return;
+      }
       qc.invalidateQueries({ queryKey: ["home"] });
       qc.invalidateQueries({ queryKey: ["tx"] });
       qc.invalidateQueries({ queryKey: ["ledger"] });
@@ -221,24 +261,36 @@ function BuyFuel() {
 
       {method === "bank" ? (
         <Card>
-          <CardContent className="space-y-1 p-5 font-mono text-sm">
-            <p>GTBank · TOPASU FUEL</p>
-            <p className="text-lg tracking-[0.12em]">0584739201</p>
-            <p className="text-xs text-muted-foreground">Demo virtual account — confirm to simulate settlement.</p>
+          <CardContent className="space-y-1 p-5 text-sm">
+            <p>Bank transfer opens Paystack.</p>
+            <p className="text-xs text-muted-foreground">
+              You get a one-time account for this fill. Rewards post only after Paystack confirms the naira.
+            </p>
           </CardContent>
         </Card>
+      ) : null}
+
+      {naira && !paystackOn ? (
+        <p className="text-xs text-muted-foreground">
+          Paystack is not connected yet. Set PAYSTACK_SECRET_KEY (test keys from the Paystack dashboard work).
+          Fuel credit and points still settle on the ledger.
+        </p>
       ) : null}
 
       <Button
         className="w-full"
         size="lg"
-        disabled={!activePump || pay.isPending || !quote.data}
+        disabled={!activePump || pay.isPending || confirm.isPending || !quote.data || (naira && !paystackOn)}
         onClick={() => pay.mutate()}
       >
-        {pay.isPending ? "Settling…" : "Confirm payment"}
+        {pay.isPending || confirm.isPending
+          ? "Settling…"
+          : naira
+            ? "Pay with Paystack"
+            : "Confirm payment"}
       </Button>
       <p className="text-center text-xs text-muted-foreground">
-        Payments are simulated for this build.{" "}
+        Card and transfer are live Paystack charges.{" "}
         <Link to="/app/scan" className="underline">
           Scan a pump instead
         </Link>

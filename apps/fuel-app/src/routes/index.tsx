@@ -89,7 +89,7 @@ function Home() {
       <section className="border-y border-border bg-card">
         <div className="mx-auto grid max-w-6xl gap-0 md:grid-cols-4">
           <Step n="01" title="Fill" body="Scan the pump plate or start a buy. Station, pump, product, and litres are locked before money moves." />
-          <Step n="02" title="Pay" body="Bank transfer, card, fuel credit, or points. Every attempt is idempotent and written to a payment record." />
+          <Step n="02" title="Pay" body="Card and bank transfer through Paystack. Fuel credit and points settle on the ledger. Every charge is idempotent." />
           <Step n="03" title="Earn" body="The rewards engine applies ₦100 → 1 point, weekend 2×, first-fill and fleet multipliers from Control." />
           <Step n="04" title="Redeem" body="Points become fuel credit. Two balances, one ledger. No pretending points are naira or crypto." />
         </div>

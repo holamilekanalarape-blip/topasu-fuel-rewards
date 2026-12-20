@@ -193,6 +193,24 @@ async function buildQuote(
   };
 }
 
+function cashDue(
+  amountKobo: number,
+  pointsBal: number,
+  method: string,
+  requested?: number,
+) {
+  let rewardsApplied = Math.min(requested ?? 0, pointsBal);
+  if (method === "rewards") {
+    rewardsApplied = Math.min(pointsBal, Math.floor(amountKobo / 100));
+  }
+  let due = amountKobo - rewardsApplied * 100;
+  if (due < 0) {
+    rewardsApplied = Math.floor(amountKobo / 100);
+    due = 0;
+  }
+  return { rewardsApplied, due };
+}
+
 async function executePay(
   sql: Sql,
   userId: string,
@@ -205,6 +223,7 @@ async function executePay(
     payment_method: "bank" | "card" | "wallet" | "rewards" | "mixed";
     rewards_to_apply?: number;
     idempotency_key?: string;
+    provider_ref?: string;
   },
 ) {
   await ensureAccount(sql, userId, null);
@@ -218,19 +237,17 @@ async function executePay(
 
   const quote = await buildQuote(sql, userId, data);
   const pointsBal = await pointsOf(sql, userId);
+  const { rewardsApplied, due } = cashDue(
+    quote.amount_kobo,
+    pointsBal,
+    data.payment_method,
+    data.rewards_to_apply,
+  );
+
   const wallet = await sql<{ fuel_credit_kobo: number }>`
     select fuel_credit_kobo from wallets where user_id = ${userId}
   `;
   const credit = wallet[0]?.fuel_credit_kobo ?? 0;
-  let rewardsApplied = Math.min(data.rewards_to_apply ?? 0, pointsBal);
-  if (data.payment_method === "rewards") {
-    rewardsApplied = Math.min(pointsBal, Math.floor(quote.amount_kobo / 100));
-  }
-  let due = quote.amount_kobo - rewardsApplied * 100;
-  if (due < 0) {
-    rewardsApplied = Math.floor(quote.amount_kobo / 100);
-    due = 0;
-  }
 
   if (data.payment_method === "wallet" && credit < due) {
     throw new Error("Insufficient fuel credit");
@@ -289,7 +306,7 @@ async function executePay(
 
   await sql`
     insert into payments (transaction_id, user_id, method, amount_kobo, status, provider_ref)
-    values (${id}, ${userId}, ${data.payment_method}, ${quote.amount_kobo}, 'confirmed', ${`PSP-${id.slice(-6)}`})
+    values (${id}, ${userId}, ${data.payment_method}, ${due}, 'confirmed', ${data.provider_ref ?? (due === 0 ? "LEDGER" : "INTERNAL")})
   `;
 
   if (data.payment_method === "wallet" || data.payment_method === "mixed") {
@@ -572,8 +589,358 @@ export const payFuel = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(paySchema)
   .handler(async ({ context, data }) => {
+    if (data.payment_method === "card" || data.payment_method === "bank") {
+      throw new Error("Card and bank transfer settle on Paystack.");
+    }
     const sql = await getSql();
     return executePay(sql, context.userId, data);
+  });
+
+export const paymentConfig = createServerFn({ method: "GET" })
+  .middleware([authMiddleware])
+  .handler(async () => {
+    const { paystackReady } = await import("./paystack.server");
+    return { paystack: paystackReady() };
+  });
+
+const checkoutSchema = z.object({
+  station_id: z.string().optional(),
+  pump_id: z.string().optional(),
+  product_code: z.string().optional(),
+  litres: z.number().positive().max(500).optional(),
+  fleet_vehicle_id: z.string().optional(),
+  ticket_code: z.string().min(4).optional(),
+  payment_method: z.enum(["bank", "card", "wallet", "rewards", "mixed"]),
+  rewards_to_apply: z.number().int().min(0).optional(),
+  idempotency_key: z.string().min(8).optional(),
+});
+
+async function publicOrigin() {
+  const { getRequest } = await import("@tanstack/react-start/server");
+  const req = getRequest();
+  const forwardedHost = req.headers.get("x-forwarded-host") ?? req.headers.get("host");
+  if (!forwardedHost) return new URL(req.url).origin;
+  const host = forwardedHost.split(",")[0].trim();
+  const protoHeader = req.headers.get("x-forwarded-proto");
+  const proto =
+    protoHeader?.split(",")[0].trim() ||
+    (host.startsWith("localhost") || host.startsWith("127.") ? "http" : "https");
+  return `${proto}://${host}`;
+}
+
+export async function settlePaystackReference(reference: string, expectedUserId?: string) {
+  const sql = await getSql();
+  const { verifyPaystack, refundPaystack } = await import("./paystack.server");
+  const rows = await sql<{
+    reference: string;
+    user_id: string;
+    station_id: string;
+    pump_id: string;
+    product_code: string;
+    litres: string;
+    amount_kobo: number;
+    due_kobo: number;
+    payment_method: "bank" | "card" | "wallet" | "rewards" | "mixed";
+    rewards_to_apply: number;
+    fleet_vehicle_id: string | null;
+    ticket_id: string | null;
+    status: string;
+    transaction_id: string | null;
+  }>`
+    select reference, user_id, station_id, pump_id, product_code, litres::text as litres,
+           amount_kobo, due_kobo, payment_method, rewards_to_apply, fleet_vehicle_id,
+           ticket_id, status, transaction_id
+    from payment_intents
+    where reference = ${reference}
+  `;
+  const intent = rows[0];
+  if (!intent) throw new Error("Unknown payment");
+  if (expectedUserId && intent.user_id !== expectedUserId) {
+    throw new Error("This payment belongs to another account");
+  }
+  if (intent.status === "paid" && intent.transaction_id) {
+    return {
+      kind: "settled" as const,
+      transaction_id: intent.transaction_id,
+      status: "paid",
+      points_earned: 0,
+      risk: 0,
+      amount_kobo: intent.amount_kobo,
+      duplicate: true as const,
+      notes: [] as string[],
+    };
+  }
+  const locked = await sql<{ reference: string }>`
+    update payment_intents set status = 'settling'
+    where reference = ${reference} and status = 'initialized'
+    returning reference
+  `;
+  if (!locked[0]) {
+    const again = await sql<{ status: string; transaction_id: string | null }>`
+      select status, transaction_id from payment_intents where reference = ${reference}
+    `;
+    if (again[0]?.status === "paid" && again[0].transaction_id) {
+      return {
+        kind: "settled" as const,
+        transaction_id: again[0].transaction_id,
+        status: "paid",
+        points_earned: 0,
+        risk: 0,
+        amount_kobo: intent.amount_kobo,
+        duplicate: true as const,
+        notes: [] as string[],
+      };
+    }
+    throw new Error("This payment is already being confirmed");
+  }
+
+  const fail = async (message: string) => {
+    try {
+      await refundPaystack(reference);
+    } catch {
+      /* charge may not be reversible yet */
+    }
+    await sql`update payment_intents set status = 'refunded' where reference = ${reference}`;
+    if (intent.ticket_id) {
+      await sql`
+        update merchant_tickets
+        set status = 'open', claimed_by = null
+        where id = ${intent.ticket_id} and status = 'reserved' and claimed_by = ${intent.user_id}
+      `;
+    }
+    throw new Error(message);
+  };
+
+  const verified = await verifyPaystack(reference);
+  if (verified.status !== "success" || verified.currency !== "NGN") {
+    await sql`
+      update payment_intents set status = 'initialized'
+      where reference = ${reference} and status = 'settling'
+    `;
+    throw new Error("Paystack has not confirmed this charge yet");
+  }
+  if (verified.amount !== intent.due_kobo) {
+    await fail("Paid amount did not match the fill. A refund was requested.");
+  }
+  const quote = await buildQuote(sql, intent.user_id, {
+    station_id: intent.station_id,
+    pump_id: intent.pump_id,
+    product_code: intent.product_code,
+    litres: Number(intent.litres),
+    fleet_vehicle_id: intent.fleet_vehicle_id ?? undefined,
+  });
+  const balance = await pointsOf(sql, intent.user_id);
+  const { due } = cashDue(quote.amount_kobo, balance, intent.payment_method, intent.rewards_to_apply);
+  if (due !== intent.due_kobo) {
+    await fail("The fill price changed after checkout. A refund was requested.");
+  }
+
+  try {
+    const paid = await executePay(sql, intent.user_id, {
+      station_id: intent.station_id,
+      pump_id: intent.pump_id,
+      product_code: intent.product_code,
+      litres: Number(intent.litres),
+      payment_method: intent.payment_method,
+      rewards_to_apply: intent.rewards_to_apply,
+      fleet_vehicle_id: intent.fleet_vehicle_id ?? undefined,
+      idempotency_key: reference,
+      provider_ref: reference,
+    });
+    await sql`
+      update payment_intents
+      set status = 'paid', transaction_id = ${paid.transaction_id}
+      where reference = ${reference}
+    `;
+    if (intent.ticket_id) {
+      await sql`
+        update merchant_tickets
+        set status = 'paid', claimed_by = ${intent.user_id}, transaction_id = ${paid.transaction_id}
+        where id = ${intent.ticket_id}
+      `;
+    }
+    return { kind: "settled" as const, ...paid };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Could not record the fill";
+    await fail(`${message}. A refund was requested.`);
+    throw err;
+  }
+}
+
+export const checkoutFuel = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(checkoutSchema)
+  .handler(async ({ context, data }) => {
+    const sql = await getSql();
+    await ensureAccount(sql, context.userId, null);
+
+    let ticketId: string | null = null;
+    let stationId = data.station_id;
+    let pumpId = data.pump_id;
+    let productCode = data.product_code;
+    let litres = data.litres;
+
+    if (data.ticket_code) {
+      const ticket = await sql<{
+        id: string;
+        station_id: string;
+        pump_id: string;
+        product_code: string;
+        litres: string | null;
+        amount_kobo: number;
+        status: string;
+        claimed_by: string | null;
+      }>`
+        select id, station_id, pump_id, product_code, litres::text as litres,
+               amount_kobo, status, claimed_by
+        from merchant_tickets
+        where code = ${data.ticket_code} and status in ('open', 'reserved')
+        order by created_at desc
+        limit 1
+      `;
+      if (!ticket[0]) throw new Error("No open pump code matches that scan");
+      if (ticket[0].status === "reserved" && ticket[0].claimed_by && ticket[0].claimed_by !== context.userId) {
+        throw new Error("Another customer is paying this pump");
+      }
+      const product = await sql<FuelProduct>`
+        select code, name, unit, price_kobo from fuel_products where code = ${ticket[0].product_code}
+      `;
+      const fromAmount = ticket[0].amount_kobo / (product[0]?.price_kobo || 104500);
+      litres =
+        ticket[0].litres && Number(ticket[0].litres) > 0
+          ? Number(ticket[0].litres)
+          : Number(fromAmount.toFixed(2));
+      stationId = ticket[0].station_id;
+      pumpId = ticket[0].pump_id;
+      productCode = ticket[0].product_code;
+      ticketId = ticket[0].id;
+      const reserved = await sql<{ id: string }>`
+        update merchant_tickets
+        set status = 'reserved', claimed_by = ${context.userId}
+        where id = ${ticketId}
+          and (status = 'open' or (status = 'reserved' and claimed_by = ${context.userId}))
+        returning id
+      `;
+      if (!reserved[0]) throw new Error("That pump code is no longer open");
+    }
+
+    if (!stationId || !pumpId || !productCode || !litres) {
+      throw new Error("Choose a station, pump, and litres");
+    }
+
+    const release = async () => {
+      if (!ticketId) return;
+      await sql`
+        update merchant_tickets
+        set status = 'open', claimed_by = null
+        where id = ${ticketId} and status = 'reserved' and claimed_by = ${context.userId}
+      `;
+    };
+
+    const quote = await buildQuote(sql, context.userId, {
+      station_id: stationId,
+      pump_id: pumpId,
+      product_code: productCode,
+      litres,
+      fleet_vehicle_id: data.fleet_vehicle_id,
+    });
+    const balance = await pointsOf(sql, context.userId);
+    const { due } = cashDue(quote.amount_kobo, balance, data.payment_method, data.rewards_to_apply);
+    const nairaMethod = data.payment_method === "card" || data.payment_method === "bank";
+
+    if (!nairaMethod || due === 0) {
+      try {
+        const paid = await executePay(sql, context.userId, {
+          station_id: stationId,
+          pump_id: pumpId,
+          product_code: productCode,
+          litres,
+          payment_method: due === 0 ? "rewards" : data.payment_method,
+          rewards_to_apply: data.rewards_to_apply,
+          fleet_vehicle_id: data.fleet_vehicle_id,
+          idempotency_key: data.idempotency_key,
+          provider_ref: due === 0 ? "POINTS" : "FUEL-CREDIT",
+        });
+        if (ticketId) {
+          await sql`
+            update merchant_tickets
+            set status = 'paid', claimed_by = ${context.userId}, transaction_id = ${paid.transaction_id}
+            where id = ${ticketId}
+          `;
+        }
+        return { kind: "settled" as const, ...paid };
+      } catch (err) {
+        await release();
+        throw err;
+      }
+    }
+
+    const { paystackReady, initializePaystack } = await import("./paystack.server");
+    if (!paystackReady()) {
+      await release();
+      throw new Error("Paystack is not connected. Add PAYSTACK_SECRET_KEY to take naira.");
+    }
+    if (due < 10000) {
+      await release();
+      throw new Error("Paystack needs at least ₦100. Apply fewer points, or pay with fuel credit.");
+    }
+
+    const user = await sql<{ email: string }>`
+      select email from "user" where id = ${context.userId}
+    `;
+    const email = user[0]?.email;
+    if (!email) {
+      await release();
+      throw new Error("This account has no email for Paystack");
+    }
+
+    const reference = `TPSU-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    let started: { authorization_url: string; reference: string };
+    try {
+      const origin = await publicOrigin();
+      started = await initializePaystack({
+        email,
+        amountKobo: due,
+        reference,
+        callbackUrl: `${origin}/app/buy`,
+        channels: data.payment_method === "bank" ? ["bank_transfer"] : ["card"],
+        metadata: {
+          user_id: context.userId,
+          station_id: stationId,
+          ticket_id: ticketId ?? "",
+        },
+      });
+    } catch (err) {
+      await release();
+      throw err;
+    }
+
+    await sql`
+      insert into payment_intents (
+        reference, user_id, station_id, pump_id, product_code, litres, amount_kobo,
+        due_kobo, payment_method, rewards_to_apply, fleet_vehicle_id, ticket_id,
+        status, authorization_url
+      ) values (
+        ${started.reference}, ${context.userId}, ${stationId}, ${pumpId}, ${productCode},
+        ${litres}, ${quote.amount_kobo}, ${due}, ${data.payment_method},
+        ${data.rewards_to_apply ?? 0}, ${data.fleet_vehicle_id ?? null}, ${ticketId},
+        'initialized', ${started.authorization_url}
+      )
+    `;
+
+    return {
+      kind: "paystack" as const,
+      authorization_url: started.authorization_url,
+      reference: started.reference,
+      amount_kobo: due,
+    };
+  });
+
+export const confirmPaystack = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.object({ reference: z.string().min(6) }))
+  .handler(async ({ context, data }) => {
+    return settlePaystackReference(data.reference, context.userId);
   });
 
 export const listTransactions = createServerFn({ method: "GET" })
@@ -702,6 +1069,9 @@ export const claimTicket = createServerFn({ method: "POST" })
     }),
   )
   .handler(async ({ context, data }) => {
+    if (data.payment_method === "card" || data.payment_method === "bank") {
+      throw new Error("Card and bank transfer settle on Paystack.");
+    }
     const sql = await getSql();
     const ticket = await sql<{
       id: string;
@@ -751,7 +1121,7 @@ export const cancelTicket = createServerFn({ method: "POST" })
     const sql = await getSql();
     await sql`
       update merchant_tickets set status = 'cancelled'
-      where id = ${data.id} and created_by = ${context.userId} and status = 'open'
+      where id = ${data.id} and created_by = ${context.userId} and status in ('open', 'reserved')
     `;
     return { ok: true as const };
   });

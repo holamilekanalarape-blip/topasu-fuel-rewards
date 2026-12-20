@@ -2,28 +2,39 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
-import { claimTicket, listOpenTickets, listStations } from "@/lib/topasu/api";
+import { checkoutFuel, listOpenTickets, paymentConfig } from "@/lib/topasu/api";
+import { makeIdempotencyKey } from "@/lib/topasu/ids";
 import { formatNaira } from "@/lib/format";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
-import { QrPlate } from "@/components/topasu/qr-plate";
+import { PumpScanner } from "@/components/topasu/pump-scanner";
 
 export const Route = createFileRoute("/app/scan")({ component: ScanPage });
 
 function ScanPage() {
   const qc = useQueryClient();
   const tickets = useQuery({ queryKey: ["tickets"], queryFn: () => listOpenTickets() });
-  const stations = useQuery({ queryKey: ["stations"], queryFn: () => listStations() });
+  const psp = useQuery({ queryKey: ["psp"], queryFn: () => paymentConfig() });
   const [code, setCode] = useState("");
   const [method, setMethod] = useState<"card" | "bank" | "wallet" | "rewards">("card");
+  const naira = method === "card" || method === "bank";
 
   const claim = useMutation({
     mutationFn: (c: string) =>
-      claimTicket({ data: { code: c, payment_method: method } }),
+      checkoutFuel({
+        data: {
+          ticket_code: c,
+          payment_method: method,
+          idempotency_key: makeIdempotencyKey(),
+        },
+      }),
     onSuccess: (res) => {
+      if (res.kind === "paystack") {
+        window.location.assign(res.authorization_url);
+        return;
+      }
       qc.invalidateQueries();
       toast.success(
         res.status === "held"
@@ -35,32 +46,17 @@ function ScanPage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
-  const sample = stations.data?.[0];
-  const pump = sample?.pumps[0];
-
   return (
     <div className="mx-auto max-w-xl space-y-6 px-4 py-6">
       <div>
         <p className="text-xs uppercase tracking-[0.18em] text-muted-foreground">Scan</p>
         <h1 className="mt-1 font-display text-4xl tracking-tight">Read the pump plate.</h1>
         <p className="mt-2 text-sm text-muted-foreground">
-          Camera capture is optional here. Enter the six-digit code from the attendant, or pick a live ticket.
+          Point the camera at the station QR, or type the six-digit code. Card and transfer charge through Paystack.
         </p>
       </div>
 
-      {sample && pump ? (
-        <Card>
-          <CardContent className="flex flex-col items-center gap-4 p-6">
-            <QrPlate
-              payload={`TOPASU:${sample.id}:${pump.pump_number}`}
-              caption={`${sample.id} · PUMP ${pump.pump_number}`}
-            />
-            <p className="text-center text-xs text-muted-foreground">
-              Sample plate · {sample.name}. Live tickets are created from the Station desk.
-            </p>
-          </CardContent>
-        </Card>
-      ) : null}
+      <PumpScanner onCode={(next) => setCode(next)} />
 
       <div className="space-y-2">
         <Label htmlFor="code">Pump code</Label>
@@ -90,13 +86,19 @@ function ScanPage() {
         ))}
       </div>
 
+      {naira && psp.data && !psp.data.paystack ? (
+        <p className="text-xs text-muted-foreground">
+          Paystack is not connected. Set PAYSTACK_SECRET_KEY before taking naira on this pump.
+        </p>
+      ) : null}
+
       <Button
         className="w-full"
         size="lg"
-        disabled={code.length < 6 || claim.isPending}
+        disabled={code.length < 6 || claim.isPending || (naira && psp.data?.paystack === false)}
         onClick={() => claim.mutate(code)}
       >
-        {claim.isPending ? "Paying…" : "Pay this pump"}
+        {claim.isPending ? "Paying…" : naira ? "Pay with Paystack" : "Pay this pump"}
       </Button>
 
       <div>
@@ -108,10 +110,7 @@ function ScanPage() {
                 <button
                   type="button"
                   className="flex w-full items-center justify-between rounded-lg border border-border bg-card px-4 py-3 text-left"
-                  onClick={() => {
-                    setCode(t.code);
-                    claim.mutate(t.code);
-                  }}
+                  onClick={() => setCode(t.code)}
                 >
                   <div>
                     <p className="text-sm">
@@ -129,7 +128,7 @@ function ScanPage() {
           </ul>
         ) : (
           <p className="text-sm text-muted-foreground">
-            No open tickets. Open the Station desk, create a fill, then return here.
+            No open tickets. Open the Station desk, create a fill, then scan that plate.
           </p>
         )}
       </div>
